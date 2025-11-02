@@ -6,15 +6,14 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
-	"syscall"
 	"time"
+
+	"github.com/mark3labs/mcp-go/server"
 
 	"github.com/isaacphi/mcp-language-server/internal/logging"
 	"github.com/isaacphi/mcp-language-server/internal/lsp"
 	"github.com/isaacphi/mcp-language-server/internal/watcher"
-	"github.com/mark3labs/mcp-go/server"
 )
 
 // Create a logger for the core component
@@ -44,9 +43,13 @@ func parseConfig() (*config, error) {
 	// Get remaining args after -- as LSP arguments
 	cfg.lspArgs = flag.Args()
 
-	// Validate workspace directory
+	// Use current directory as workspace if not specified
 	if cfg.workspaceDir == "" {
-		return nil, fmt.Errorf("workspace directory is required")
+		pwd, err := os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("failed to get current working directory: %v", err)
+		}
+		cfg.workspaceDir = pwd
 	}
 
 	workspaceDir, err := filepath.Abs(cfg.workspaceDir)
@@ -126,10 +129,6 @@ func (s *mcpServer) start() error {
 func main() {
 	coreLogger.Info("MCP Language Server starting")
 
-	done := make(chan struct{})
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
 	config, err := parseConfig()
 	if err != nil {
 		coreLogger.Fatal("%v", err)
@@ -140,57 +139,16 @@ func main() {
 		coreLogger.Fatal("%v", err)
 	}
 
-	// Parent process monitoring channel
-	parentDeath := make(chan struct{})
-
-	// Monitor parent process termination
-	// Claude desktop does not properly kill child processes for MCP servers
-	go func() {
-		ppid := os.Getppid()
-		coreLogger.Debug("Monitoring parent process: %d", ppid)
-
-		ticker := time.NewTicker(100 * time.Millisecond)
-		defer ticker.Stop()
-
-		for {
-			select {
-			case <-ticker.C:
-				currentPpid := os.Getppid()
-				if currentPpid != ppid && (currentPpid == 1 || ppid == 1) {
-					coreLogger.Info("Parent process %d terminated (current ppid: %d), initiating shutdown", ppid, currentPpid)
-					close(parentDeath)
-					return
-				}
-			case <-done:
-				return
-			}
-		}
-	}()
-
-	// Handle shutdown triggers
-	go func() {
-		select {
-		case sig := <-sigChan:
-			coreLogger.Info("Received signal %v in PID: %d", sig, os.Getpid())
-			cleanup(server, done)
-		case <-parentDeath:
-			coreLogger.Info("Parent death detected, initiating shutdown")
-			cleanup(server, done)
-		}
-	}()
+	defer cleanup(server)
 
 	if err := server.start(); err != nil {
 		coreLogger.Error("Server error: %v", err)
-		cleanup(server, done)
+		cleanup(server)
 		os.Exit(1)
 	}
-
-	<-done
-	coreLogger.Info("Server shutdown complete for PID: %d", os.Getpid())
-	os.Exit(0)
 }
 
-func cleanup(s *mcpServer, done chan struct{}) {
+func cleanup(s *mcpServer) {
 	coreLogger.Info("Cleanup initiated for PID: %d", os.Getpid())
 
 	// Create a context with timeout for shutdown operations
@@ -232,13 +190,6 @@ func cleanup(s *mcpServer, done chan struct{}) {
 		if err := s.lspClient.Close(); err != nil {
 			coreLogger.Error("Failed to close LSP client: %v", err)
 		}
-	}
-
-	// Send signal to the done channel
-	select {
-	case <-done: // Channel already closed
-	default:
-		close(done)
 	}
 
 	coreLogger.Info("Cleanup completed for PID: %d", os.Getpid())
